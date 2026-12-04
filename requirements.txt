@@ -1,0 +1,10 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Fri Dec  4 13:56:40 2026
+
+@author: MINH MAN
+"""
+
+streamlit
+python-docx
+pandas
