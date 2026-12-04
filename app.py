@@ -6,266 +6,161 @@ Created on Fri Dec  4 13:37:48 2026
 """
 
 import streamlit as st
-import math
-import io
 import pandas as pd
+import math
+from io import BytesIO
 from docx import Document
-from docx.shared import RGBColor, Pt
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.shared import Pt, RGBColor
 
-# Cấu hình trang web
 st.set_page_config(page_title="Kiểm Tra Dầm BTCT - TCVN 5574:2018", layout="wide")
 
-st.title("ỨNG DỤNG KIỂM TRA DẦM BTCT & XUẤT THUYẾT MINH WORD")
-st.caption("Tiêu chuẩn áp dụng: TCVN 5574:2018 | Tính toán tự động, khảo sát tham số & xuất báo cáo .DOCX")
+BETON = {"B15": 8.5, "B20": 11.5, "B25": 14.5, "B30": 17.0, "B35": 19.5}
+THEP = {
+    "CB240-T": {"Rs": 210, "Es": 200000},
+    "CB300-V": {"Rs": 260, "Es": 200000},
+    "CB400-V": {"Rs": 350, "Es": 200000},
+    "CB500-V": {"Rs": 435, "Es": 200000},
+}
 
-# =====================================================================
-# 1. HÀM LÕI TÍNH TOÁN DẦM THEO TCVN 5574:2018 (KHÔNG HARDCODE)
-# =====================================================================
-def tinh_toan_dam(ten, b, h, a, L, q, Rb, Rs, ten_bt, ten_thep):
-    Es = 200000.0   # Mô đun đàn hồi cốt thép (MPa)
-    eb2 = 0.0035    # Biến dạng cực hạn của bê tông nén
+def tinh_dam(b, h, a, M, mac_bt, mac_thep, n, d):
+    Rb = round(BETON[mac_bt] * 0.9, 3)  # gamma_b2 = 0.9
+    Rs = THEP[mac_thep]["Rs"]
+    Es = THEP[mac_thep]["Es"]
+    h0 = h - a
+    As = n * math.pi * (d ** 2) / 4
 
-    h0 = h - a                          # Chiều cao làm việc của tiết diện (mm)
-    M = (q * L * L) / 8.0               # Mô-men uốn lớn nhất (kNm)
-    Q = (q * L) / 2.0                   # Lực cắt lớn nhất (kN)
+    # 1. Hệ số giới hạn vùng nén xi_R
+    eps_s_el = Rs / Es
+    eps_b2 = 0.0035
+    xi_R = 0.8 / (1 + eps_s_el / eps_b2)
 
-    # Tính hệ số hạn chế vùng nén xi_R và alpha_R
-    es_el = Rs / Es
-    xi_R = 0.8 / (1.0 + es_el / eb2)
-    alpha_R = xi_R * (1.0 - 0.5 * xi_R)
+    # 2. Hệ số vùng nén thực tế xi và hệ số chịu uốn alpha_m
+    xi = (Rs * As) / (Rb * b * h0)
+    alpha_m = xi * (1 - 0.5 * xi)
+    M_gh = (alpha_m * Rb * b * (h0 ** 2)) / 1e6
 
-    # Hệ số alpha_m thực tế
-    alpha_m = (M * 1_000_000.0) / (Rb * b * h0 * h0)
-
-    # Kiểm tra chịu uốn và chịu nén nghiêng (lực cắt)
-    Q_max = 0.3 * Rb * b * h0 * 0.001   # kN
-    dat_uon = (alpha_m <= alpha_R)
-    dat_cat = (Q <= Q_max)
-    dat_chung = dat_uon and dat_cat
-
-    xi = 0.0
-    As = 0.0
-    mu = 0.0
-    if dat_uon:
-        xi = 1.0 - math.sqrt(1.0 - 2.0 * alpha_m)
-        As = (xi * Rb * b * h0) / Rs    # Diện tích cốt thép yêu cầu (mm2)
-        mu = (As / (b * h0)) * 100.0    # Hàm lượng cốt thép (%)
-
+    dat = (M_gh >= M) and (xi <= xi_R)
     return {
-        "Tên dầm": ten,
-        "b (mm)": b,
-        "h (mm)": h,
-        "a (mm)": a,
-        "h0 (mm)": h0,
-        "Nhịp L (m)": L,
-        "Tải q (kN/m)": q,
-        "Bê tông": ten_bt,
-        "Cốt thép": ten_thep,
-        "Rb (MPa)": Rb,
-        "Rs (MPa)": Rs,
-        "M (kNm)": round(M, 2),
-        "Q (kN)": round(Q, 2),
-        "Q_max (kN)": round(Q_max, 2),
+        "b": b, "h": h, "a": a, "h0": h0, "M": M,
+        "mac_bt": mac_bt, "mac_thep": mac_thep,
+        "Rb": Rb, "Rs": Rs, "Es": Es,
+        "n": n, "d": d, "As": round(As, 2),
+        "eps_s_el": round(eps_s_el, 6),
         "xi_R": round(xi_R, 4),
-        "alpha_R": round(alpha_R, 4),
+        "xi": round(xi, 4),
         "alpha_m": round(alpha_m, 4),
-        "As (mm2)": round(As, 2) if dat_uon else 0.0,
-        "Hàm lượng mu (%)": round(mu, 2) if dat_uon else 0.0,
-        "Kết luận": "Đạt" if dat_chung else "Không đạt",
-        "dat_uon": dat_uon,
-        "dat_cat": dat_cat,
-        "dat_chung": dat_chung
+        "M_gh": round(M_gh, 2),
+        "dat": dat
     }
 
-# =====================================================================
-# 2. HÀM TẠO FILE WORD THUYẾT MINH CÓ ĐIỀU KIỆN (ĐẠT / KHÔNG ĐẠT)
-# =====================================================================
-def tao_file_word(danh_sach_kq, tieu_de_chung=None):
+def tao_word(kq):
     doc = Document()
+    doc.styles['Normal'].font.name = 'Times New Roman'
+    doc.styles['Normal'].font.size = Pt(13)
 
-    if tieu_de_chung:
-        p_main = doc.add_paragraph()
-        p_main.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        r_main = p_main.add_run(tieu_de_chung)
-        r_main.bold = True
-        r_main.font.size = Pt(16)
+    doc.add_heading('THUYẾT MINH KIỂM TRA DẦM BTCT (TCVN 5574:2018)', 1)
+    doc.add_paragraph(f"1. Tiết diện: b x h = {kq['b']} x {kq['h']} mm, a = {kq['a']} mm => h0 = {kq['h0']} mm.")
+    doc.add_paragraph(f"2. Vật liệu: {kq['mac_bt']} (Rb = {kq['Rb']} MPa), {kq['mac_thep']} (Rs = {kq['Rs']} MPa, Es = {kq['Es']} MPa).")
+    doc.add_paragraph(f"3. Cốt thép: {kq['n']}Ø{kq['d']} => As = {kq['As']} mm2. Nội lực M = {kq['M']} kN.m.")
+    doc.add_paragraph(f"4. Hệ số giới hạn vùng nén: xi_R = 0.8 / (1 + (Rs/Es)/0.0035) = {kq['xi_R']}")
+    doc.add_paragraph(f"5. Hệ số chịu uốn: xi = (Rs*As)/(Rb*b*h0) = {kq['xi']} => alpha_m = xi*(1 - 0.5*xi) = {kq['alpha_m']}")
+    doc.add_paragraph(f"6. Khả năng chịu uốn: M_gh = alpha_m * Rb * b * h0^2 = {kq['M_gh']} kN.m.")
 
-    for idx, kq in enumerate(danh_sach_kq):
-        # Tiêu đề từng dầm
-        p_title = doc.add_paragraph()
-        prefix = f"CHƯƠNG {idx + 1}. " if len(danh_sach_kq) > 1 else ""
-        r_title = p_title.add_run(f"{prefix}THUYẾT MINH KIỂM TRA DẦM BTCT: {kq['Tên dầm']}")
-        r_title.bold = True
-        r_title.font.size = Pt(13)
+    p = doc.add_paragraph()
+    r = p.add_run("KẾT LUẬN: ĐẠT YÊU CẦU" if kq["dat"] else "CẢNH BÁO: KHÔNG ĐẠT YÊU CẦU")
+    r.bold = True
+    r.font.color.rgb = RGBColor(0, 128, 0) if kq["dat"] else RGBColor(200, 0, 0)
 
-        # Mục 1: Số liệu đầu vào
-        doc.add_paragraph("1. Thông số đầu vào:", style="List Bullet")
-        doc.add_paragraph(f"   - Kích thước tiết diện: b = {kq['b (mm)']} mm, h = {kq['h (mm)']} mm, lớp bảo vệ a = {kq['a (mm)']} mm => Chiều cao làm việc h0 = {kq['h0 (mm)']} mm.")
-        doc.add_paragraph(f"   - Nhịp tính toán: L = {kq['Nhịp L (m)']} m; Tải trọng phân bố đều: q = {kq['Tải q (kN/m)']} kN/m.")
-        doc.add_paragraph(f"   - Vật liệu: Bê tông {kq['Bê tông']} (Rb = {kq['Rb (MPa)']} MPa); Cốt thép {kq['Cốt thép']} (Rs = {kq['Rs (MPa)']} MPa).")
+    buf = BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf
 
-        # Mục 2: Kết quả tính toán
-        doc.add_paragraph("2. Tính toán nội lực & Kiểm tra khả năng chịu lực (TCVN 5574:2018):", style="List Bullet")
-        doc.add_paragraph(f"   - Mô-men uốn lớn nhất: M = q.L² / 8 = {kq['M (kNm)']} kNm.")
-        doc.add_paragraph(f"   - Lực cắt lớn nhất: Q = q.L / 2 = {kq['Q (kN)']} kN.")
-        doc.add_paragraph(f"   - Hệ số giới hạn vùng nén: ξR = {kq['xi_R']} => αR = {kq['alpha_R']}.")
-        doc.add_paragraph(f"   - Hệ số chịu uốn thực tế: αm = {kq['alpha_m']}.")
-        doc.add_paragraph(f"   - Lực cắt giới hạn nén nghiêng: Qmax = 0.3.Rb.b.h0 = {kq['Q_max (kN)']} kN.")
+# ==================== GIAO DIỆN ====================
+st.title("🏗️ Kiểm Tra Khả Năng Chịu Uốn Dầm BTCT (TCVN 5574:2018)")
 
-        # Mục 3: Kết luận CÓ ĐIỀU KIỆN (Đạt hiện đoạn văn khác Không đạt)
-        doc.add_paragraph("3. Đánh giá & Kết luận thiết kế:", style="List Bullet")
-        p_kl = doc.add_paragraph()
-
-        if kq["dat_chung"]:
-            r_tag = p_kl.add_run("   => KẾT LUẬN: ĐẠT YÊU CẦU CHỊU LỰC. ")
-            r_tag.bold = True
-            r_tag.font.color.rgb = RGBColor(0, 128, 0)  # Màu xanh lá
-            p_kl.add_run(
-                f"Tiết diện dầm {kq['b (mm)']}x{kq['h (mm)']} mm đảm bảo điều kiện chịu uốn "
-                f"(αm = {kq['alpha_m']} ≤ αR = {kq['alpha_R']}) và điều kiện nén nghiêng "
-                f"(Q = {kq['Q (kN)']} kN ≤ Qmax = {kq['Q_max (kN)']} kN). "
-                f"Diện tích cốt thép dọc chịu kéo yêu cầu tối thiểu là As,yc = {kq['As (mm2)']} mm² "
-                f"(hàm lượng cốt thép μ = {kq['Hàm lượng mu (%)']}%)."
-            )
-        else:
-            r_tag = p_kl.add_run("   => CẢNH BÁO: KHÔNG ĐẠT YÊU CẦU CHỊU LỰC. ")
-            r_tag.bold = True
-            r_tag.font.color.rgb = RGBColor(220, 38, 38)  # Màu đỏ
-            ly_do = []
-            if not kq["dat_uon"]:
-                ly_do.append(f"αm = {kq['alpha_m']} > αR = {kq['alpha_R']} (phá hoại giòn vùng nén do uốn)")
-            if not kq["dat_cat"]:
-                ly_do.append(f"Q = {kq['Q (kN)']} kN > Qmax = {kq['Q_max (kN)']} kN (quá tải nén nghiêng)")
-            p_kl.add_run(
-                f"Tiết diện dầm {kq['b (mm)']}x{kq['h (mm)']} mm không đủ khả năng chịu lực do {', '.join(ly_do)}. "
-                f"Kiến nghị kỹ sư tăng chiều cao tiết diện dầm h hoặc nâng cấp độ bền bê tông."
-            )
-
-        doc.add_paragraph("")  # Dòng trống ngăn cách giữa các dầm
-
-    buffer = io.BytesIO()
-    doc.save(buffer)
-    return buffer.getvalue()
-
-# =====================================================================
-# GIAO DIỆN PHẦN 1: NHẬP SỐ LIỆU 1 DẦM & XUẤT WORD
-# =====================================================================
-st.header("1. Kiểm tra 1 dầm đơn lẻ & Xuất thuyết minh Word")
-
-col1, col2, col3, col4 = st.columns(4)
+col1, col2 = st.columns([1, 1.5])
 with col1:
-    ten_dam = st.text_input("Ký hiệu dầm", value="D1")
-    L = st.number_input("Nhịp tính toán L (m)", value=6.0, step=0.5)
+    st.subheader("1. Nhập dữ liệu")
+    b = st.number_input("Bề rộng b (mm)", value=220, step=10)
+    h = st.number_input("Chiều cao h (mm)", value=450, step=10)
+    a = st.number_input("Lớp bảo vệ a (mm)", value=35, step=5)
+    M = st.number_input("Mômen M (kN.m)", value=120.0, step=5.0)
+    mac_bt = st.selectbox("Bê tông", list(BETON.keys()), index=2)
+    mac_thep = st.selectbox("Cốt thép", list(THEP.keys()), index=2)
+    n = st.number_input("Số thanh thép (n)", value=3, step=1)
+    d = st.selectbox("Đường kính Ø (mm)", [14, 16, 18, 20, 22, 25], index=3)
+
+if b <= 0 or h <= 0 or a <= 0 or a >= h / 2 or M <= 0 or n < 1:
+    st.error("❌ Dữ liệu nhập không hợp lệ (kích thước, nội lực phải > 0 và a < h/2).")
+    st.stop()
+
+kq = tinh_dam(b, h, a, M, mac_bt, mac_thep, n, d)
+
 with col2:
-    b = st.number_input("Bề rộng dầm b (mm)", value=220.0, step=10.0)
-    q = st.number_input("Tải trọng phân bố q (kN/m)", value=28.5, step=0.5)
-with col3:
-    h = st.number_input("Chiều cao dầm h (mm)", value=450.0, step=10.0)
-    ds_betong = {"B20 (Rb = 11.5 MPa)": 11.5, "B25 (Rb = 14.5 MPa)": 14.5, "B30 (Rb = 17.0 MPa)": 17.0}
-    ten_bt = st.selectbox("Cấp độ bền bê tông", list(ds_betong.keys()), index=1)
-    Rb = ds_betong[ten_bt]
-with col4:
-    a = st.number_input("Lớp bảo vệ a (mm)", value=35.0, step=5.0)
-    ds_thep = {"CB300-V (Rs = 260 MPa)": 260.0, "CB400-V (Rs = 350 MPa)": 350.0, "CB500-V (Rs = 435 MPa)": 435.0}
-    ten_thep = st.selectbox("Nhóm cốt thép dọc", list(ds_thep.keys()), index=1)
-    Rs = ds_thep[ten_thep]
+    st.subheader("2. Kết quả & Công thức tính")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("ξ_R", kq["xi_R"])
+    c2.metric("ξ", kq["xi"])
+    c3.metric("α_m", kq["alpha_m"])
+    c4.metric("M_gh (kN.m)", kq["M_gh"])
 
-# CHẶN ĐẦU VÀO SAI (VALIDATION)
-loi_dau_vao = []
-if ten_dam.strip() == "":
-    loi_dau_vao.append("Ký hiệu dầm không được để trống.")
-if b <= 0 or b > 3000:
-    loi_dau_vao.append("Bề rộng dầm b phải lớn hơn 0 và ≤ 3000 mm.")
-if h <= 0 or h > 4000:
-    loi_dau_vao.append("Chiều cao dầm h phải lớn hơn 0 và ≤ 4000 mm.")
-if a <= 0 or a >= h / 2:
-    loi_dau_vao.append("Lớp bảo vệ a phải lớn hơn 0 và nhỏ hơn h/2.")
-if L <= 0 or L > 40:
-    loi_dau_vao.append("Nhịp dầm L phải lớn hơn 0 và ≤ 40 m.")
-if q <= 0 or q > 2000:
-    loi_dau_vao.append("Tải trọng q phải lớn hơn 0 và ≤ 2000 kN/m.")
+    # Công thức tính toán rõ ràng
+    st.markdown(f"""
+    * **Hệ số giới hạn vùng nén ($\\xi_R$):**
+      $$\\xi_R = \\frac{{0.8}}{{1 + \\frac{{\\varepsilon_{{s,el}}}}{{\\varepsilon_{{b2}}}}}} = \\frac{{0.8}}{{1 + \\frac{{{kq['Rs']}/{kq['Es']}}}{{0.0035}}}} = \\mathbf{{{kq['xi_R']}}}$$
+    * **Hệ số vùng nén thực tế ($\\xi$) & Hệ số chịu uốn ($\\alpha_m$):**
+      $$\\xi = \\frac{{R_s \\cdot A_s}}{{R_b \\cdot b \\cdot h_0}} = \\frac{{{kq['Rs']} \\times {kq['As']}}}{{{kq['Rb']} \\times {kq['b']} \\times {kq['h0']}}} = \\mathbf{{{kq['xi']}}}$$
+      $$\\alpha_m = \\xi \\cdot (1 - 0.5 \\cdot \\xi) = {kq['xi']} \\cdot (1 - 0.5 \\cdot {kq['xi']}) = \\mathbf{{{kq['alpha_m']}}}$$
+    * **Khả năng chịu uốn giới hạn ($M_{{gh}}$):**
+      $$M_{{gh}} = \\alpha_m \\cdot R_b \\cdot b \\cdot h_0^2 = {kq['alpha_m']} \\times {kq['Rb']} \\times {kq['b']} \\times {kq['h0']}^2 \\times 10^{{-6}} = \\mathbf{{{kq['M_gh']}\\text{{ kN.m}}}}$$
+    """)
 
-if len(loi_dau_vao) > 0:
-    for loi in loi_dau_vao:
-        st.error(f"Lỗi đầu vào: {loi}")
-    st.stop()  # Dừng chương trình ngay lập tức nếu đầu vào sai
+    if kq["dat"]:
+        st.success(f"✅ ĐẠT: M_gh = {kq['M_gh']} kN.m ≥ M = {kq['M']} kN.m (ξ = {kq['xi']} ≤ ξ_R = {kq['xi_R']})")
+    else:
+        st.error(f"⚠️ KHÔNG ĐẠT: M_gh = {kq['M_gh']} kN.m < M = {kq['M']} kN.m hoặc ξ > ξ_R")
 
-# Tính toán 1 dầm
-kq_don = tinh_toan_dam(ten_dam, b, h, a, L, q, Rb, Rs, ten_bt, ten_thep)
+    # Khung xem trước thuyết minh Word
+    with st.expander("👁️ Xem trước nội dung file Word (.docx)", expanded=True):
+        st.text(f"""THUYẾT MINH KIỂM TRA DẦM BTCT (TCVN 5574:2018)
+1. Tiết diện: b x h = {kq['b']} x {kq['h']} mm, a = {kq['a']} mm => h0 = {kq['h0']} mm.
+2. Vật liệu: {kq['mac_bt']} (Rb = {kq['Rb']} MPa), {kq['mac_thep']} (Rs = {kq['Rs']} MPa, Es = {kq['Es']} MPa).
+3. Cốt thép: {kq['n']}Ø{kq['d']} => As = {kq['As']} mm2. Nội lực M = {kq['M']} kN.m.
+4. Hệ số giới hạn vùng nén: xi_R = {kq['xi_R']}
+5. Hệ số chịu uốn: xi = {kq['xi']} => alpha_m = {kq['alpha_m']}
+6. Khả năng chịu uốn: M_gh = {kq['M_gh']} kN.m.
+KẾT LUẬN: {'ĐẠT YÊU CẦU' if kq['dat'] else 'CẢNH BÁO: KHÔNG ĐẠT YÊU CẦU'}""")
 
-# Hiển thị kết quả trực quan
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Mô-men uốn M", f"{kq_don['M (kNm)']} kNm")
-m2.metric("Lực cắt Q", f"{kq_don['Q (kN)']} kN")
-m3.metric("Hệ số αm / αR", f"{kq_don['alpha_m']} / {kq_don['alpha_R']}")
-m4.metric("Thép yêu cầu As", f"{kq_don['As (mm2)']} mm²" if kq_don["dat_uon"] else "Quá tải")
-
-if kq_don["dat_chung"]:
-    st.success(f"KẾT LUẬN: DẦM {ten_dam} ĐẠT YÊU CẦU CHỊU LỰC (Hàm lượng thép μ = {kq_don['Hàm lượng mu (%)']}%).")
-else:
-    st.warning(f"CẢNH BÁO: DẦM {ten_dam} KHÔNG ĐẠT YÊU CẦU CHỊU LỰC. Vui lòng tăng chiều cao h hoặc chọn mác bê tông cao hơn!")
-
-file_word_don = tao_file_word([kq_don])
-st.download_button(
-    label="📥 Tải Thuyết Minh Word 1 Dầm (.docx)",
-    data=file_word_don,
-    file_name=f"Thuyet_Minh_Dam_{ten_dam}.docx",
-    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-)
-
-st.divider()
-
-# =====================================================================
-# GIAO DIỆN PHẦN 2: KHẢO SÁT >= 20 TRƯỜNG HỢP + BIỂU ĐỒ + CSV + WORD
-# =====================================================================
-st.header("2. Khảo sát tham số (≥ 20 trường hợp) & Xuất hàng loạt")
-
-c_ks1, c_ks2, c_ks3 = st.columns(3)
-with c_ks1:
-    so_luong = st.number_input("Số trường hợp khảo sát (tối thiểu 20)", min_value=20, max_value=100, value=20, step=1)
-with c_ks2:
-    L_bat_dau = st.number_input("Nhịp L bắt đầu (m)", min_value=1.0, max_value=20.0, value=4.0, step=0.5)
-with c_ks3:
-    buoc_nhay_L = st.number_input("Bước nhảy nhịp ΔL (m)", min_value=0.05, max_value=2.0, value=0.2, step=0.05)
-
-# Vòng lặp chạy khảo sát >= 20 trường hợp
-danh_sach_khao_sat = []
-for i in range(int(so_luong)):
-    L_hien_tai = round(L_bat_dau + i * buoc_nhay_L, 2)
-    kq_i = tinh_toan_dam(f"TH-{i+1} (L={L_hien_tai}m)", b, h, a, L_hien_tai, q, Rb, Rs, ten_bt, ten_thep)
-    danh_sach_khao_sat.append(kq_i)
-
-df_khao_sat = pd.DataFrame(danh_sach_khao_sat)
-bang_hien_thi = df_khao_sat[["Tên dầm", "Nhịp L (m)", "Tải q (kN/m)", "M (kNm)", "Q (kN)", "alpha_m", "alpha_R", "As (mm2)", "Kết luận"]]
-
-# Vẽ biểu đồ trực quan ngay trên app
-st.subheader("Biểu đồ khảo sát Mô-men uốn M (kNm) theo nhịp L")
-st.bar_chart(data=bang_hien_thi, x="Nhịp L (m)", y="M (kNm)")
-
-# Hiển thị bảng số liệu
-st.subheader(f"Bảng tổng hợp kết quả {int(so_luong)} trường hợp")
-st.dataframe(bang_hien_thi, use_container_width=True)
-
-# Nút xuất CSV và xuất Word hàng loạt >= 20 dầm
-btn1, btn2 = st.columns(2)
-with btn1:
-    csv_bytes = bang_hien_thi.to_csv(index=False).encode("utf-8-sig")
     st.download_button(
-        label="📊 Xuất bảng kết quả ra CSV (.csv)",
-        data=csv_bytes,
-        file_name=f"Khao_Sat_{int(so_luong)}_Truong_Hop.csv",
-        mime="text/csv"
-    )
-
-with btn2:
-    word_hang_loat = tao_file_word(
-        danh_sach_khao_sat,
-        tieu_de_chung=f"BÁO CÁO THUYẾT MINH TỔNG HỢP {int(so_luong)} TRƯỜNG HỢP DẦM BTCT"
-    )
-    st.download_button(
-        label=f"📑 Xuất Word hàng loạt ({int(so_luong)} dầm).docx",
-        data=word_hang_loat,
-        file_name=f"Thuyet_Minh_Hang_Loat_{int(so_luong)}_Dam.docx",
+        "📥 Tải file Word thuyết minh (.docx)",
+        data=tao_word(kq),
+        file_name=f"ThuyetMinh_Dam_{b}x{h}.docx",
         mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     )
+
+# ==================== KHẢO SÁT 20 TRƯỜNG HỢP ====================
+st.divider()
+st.subheader("📊 Khảo sát 20 trường hợp (thay đổi h từ 300 đến 680 mm)")
+
+ds = []
+for i in range(20):
+    hi = 300 + i * 20
+    r = tinh_dam(220, hi, 35, 120.0, "B25", "CB400-V", 3, 20)
+    ds.append({
+        "TH": i + 1, "h (mm)": hi, "h0 (mm)": r["h0"],
+        "ξ_R": r["xi_R"], "ξ": r["xi"], "α_m": r["alpha_m"],
+        "M_gh (kN.m)": r["M_gh"], "M (kN.m)": r["M"],
+        "Kết quả": "ĐẠT" if r["dat"] else "KHÔNG ĐẠT"
+    })
+df = pd.DataFrame(ds)
+
+st.bar_chart(df.set_index("h (mm)")[["M_gh (kN.m)", "M (kN.m)"]])
+st.dataframe(df, use_container_width=True, hide_index=True)
+
+st.download_button(
+    "📥 Xuất CSV 20 trường hợp",
+    data=df.to_csv(index=False).encode("utf-8-sig"),
+    file_name="KhaoSat_20_Dam.csv",
+    mime="text/csv"
+)
