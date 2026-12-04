@@ -105,4 +105,4 @@ def tao_file_word(danh_sach_kq, tieu_de_chung=None):
         # Mục 1: Số liệu đầu vào
         doc.add_paragraph("1. Thông số đầu vào:", style="List Bullet")
         doc.add_paragraph(f"   - Kích thước tiết diện: b = {kq['b (mm)']} mm, h = {kq['h (mm)']} mm, lớp bảo vệ a = {kq['a (mm)']} mm => Chiều cao làm việc h0 = {kq['h0 (mm)']} mm.")
-        doc.add_paragraph(f"   - Nhịp tính toán: L = {kq['Nhịp L (m)']} m; Tải trọng phân bố đều: q = {kq['Tải q (kN/m)
+        doc.add_paragraph(f"   - Nhịp tính toán: L = {kq['Nhịp L (m)']} m; Tải trọng phân bố đều: q = {kq['Tải q (kN/m)']} kN/m.")
